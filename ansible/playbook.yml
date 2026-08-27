@@ -1,0 +1,162 @@
+---
+- name: Configure MicroK8s node
+  hosts: k8s
+  become: true
+  # Facts после wait_for_connection: иначе Gathering Facts падает, пока sshd ещё не поднялся
+  gather_facts: false
+
+  vars:
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o ConnectionAttempts=30"
+    microk8s_user: ubuntu
+    csr_template: /var/snap/microk8s/current/certs/csr.conf.template
+
+  tasks:
+    - name: Wait until SSH is ready
+      ansible.builtin.wait_for_connection:
+        delay: 10
+        sleep: 5
+        timeout: 600
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      ansible.builtin.apt:
+        name:
+          - snapd
+          - curl
+          - apt-transport-https
+          - ca-certificates
+          - bash-completion
+        state: present
+
+    - name: Ensure snapd is running
+      ansible.builtin.systemd:
+        name: snapd
+        state: started
+        enabled: true
+
+    - name: Check if MicroK8s is installed
+      ansible.builtin.command: snap list microk8s
+      register: microk8s_snap
+      changed_when: false
+      failed_when: false
+
+    - name: Install MicroK8s
+      ansible.builtin.command: snap install microk8s --classic
+      when: microk8s_snap.rc != 0
+
+
+    - name: Add user to microk8s group
+      ansible.builtin.user:
+        name: "{{ microk8s_user }}"
+        groups: microk8s
+        append: true
+
+    - name: Ensure .kube directory exists
+      ansible.builtin.file:
+        path: "/home/{{ microk8s_user }}/.kube"
+        state: directory
+        owner: "{{ microk8s_user }}"
+        group: "{{ microk8s_user }}"
+        mode: "0755"
+
+    - name: Wait until MicroK8s is ready
+      ansible.builtin.command: microk8s status --wait-ready
+      register: microk8s_status
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: microk8s_status.rc == 0
+
+    - name: Get kubectl stable version
+      ansible.builtin.uri:
+        url: https://storage.googleapis.com/kubernetes-release/release/stable.txt
+        return_content: true
+      register: kubectl_version
+      check_mode: false
+
+    - name: Download kubectl
+      ansible.builtin.get_url:
+        url: "https://storage.googleapis.com/kubernetes-release/release/{{ kubectl_version.content | trim }}/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Ensure kubectl bash completion is in .bashrc
+      ansible.builtin.lineinfile:
+        path: "/home/{{ microk8s_user }}/.bashrc"
+        line: "source <(kubectl completion bash)"
+        create: true
+        owner: "{{ microk8s_user }}"
+        group: "{{ microk8s_user }}"
+        mode: "0644"
+
+    - name: Enable MicroK8s dashboard addon
+      ansible.builtin.command: microk8s enable dashboard
+      register: dashboard_enable
+      changed_when: "'already enabled' not in dashboard_enable.stdout | lower"
+      retries: 5
+      delay: 15
+      until: dashboard_enable.rc == 0
+
+    - name: Ensure external IP is in csr.conf.template
+      ansible.builtin.lineinfile:
+        path: "{{ csr_template }}"
+        insertafter: "^\\[ alt_names \\]"
+        line: "IP.99 = {{ ansible_host }}"
+        regexp: "^IP\\.99\\s*="
+
+    # ДЗ требует front-proxy-client; server.crt нужен для доступа к API с внешнего IP
+    - name: Refresh MicroK8s certificates for external access
+      ansible.builtin.command: "microk8s refresh-certs --cert {{ item }}"
+      loop:
+        - front-proxy-client.crt
+        - server.crt
+      register: refresh_certs
+      changed_when: true
+
+    - name: Wait until MicroK8s is ready after cert refresh
+      ansible.builtin.command: microk8s status --wait-ready
+      register: microk8s_ready_after_certs
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: microk8s_ready_after_certs.rc == 0
+
+    - name: Export kubeconfig for ubuntu user (server = external IP)
+      ansible.builtin.shell: |
+        set -o pipefail
+        microk8s config \
+          | sed "s#https://[^:]*:16443#https://{{ ansible_host }}:16443#" \
+          > /home/{{ microk8s_user }}/.kube/config
+        chown {{ microk8s_user }}:{{ microk8s_user }} /home/{{ microk8s_user }}/.kube/config
+        chmod 600 /home/{{ microk8s_user }}/.kube/config
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Wait until dashboard proxy is ready
+      ansible.builtin.command: >
+        microk8s kubectl -n kubernetes-dashboard
+        get svc kubernetes-dashboard-kong-proxy
+      register: dashboard_svc
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: dashboard_svc.rc == 0
+
+    - name: Verify cluster nodes
+      ansible.builtin.command: microk8s kubectl get nodes
+      register: nodes
+      changed_when: false
+
+    - name: Show cluster nodes
+      ansible.builtin.debug:
+        var: nodes.stdout_lines
