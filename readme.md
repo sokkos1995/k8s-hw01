@@ -106,3 +106,7 @@ kubectl -n kubernetes-dashboard create token default
 cd terraform
 terraform destroy
 ```
+
+## Эталонное решение
+
+https://github.com/netology-code/kuber-homeworks_1.1_reference_03.25
